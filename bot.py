@@ -1,8 +1,11 @@
 import asyncio
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import random
-from datetime import datetime, timedelta
+import threading
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -17,44 +20,46 @@ from telegram.ext import (
 BOT_TOKEN = "9184640870:AAEH1SktubZ1q2b3A8Ve5AvAWbeOZ-pLpLo"
 
 DATA_FILE = "rejali_data.json"
+UZ_OFFSET = timedelta(hours=5)
 
 MOTIVATION_MESSAGES = [
     "{name}, boshlagan ishingizni oxiriga yetkazish o'zingizga bo'lgan ishonchni oshiradi. Davom eting!",
     "{name}, kichik qadamlar ham katta natijalarga olib boradi. Rejangizdagi navbatdagi ishga bir qarang.",
-    "{name}, intizom — kayfiyatga bog'liq bo'lmagan harakatdir. Rejalaringizda bardavom bo'ling!",
+    "{name}, intizom - kayfiyatga bog'liq bo'lmagan harakatdir. Rejalaringizda bardavom bo'ling!",
     "{name}, bugungi harakatingiz ertangi natijangizni belgilaydi. Rejangizni yodda tuting!",
-    "{name}, to'xtab qolmaslikning o'zi katta yutuq. Rejangizdagi vazifalarni birin-ketin yoping.",
+    "{name}, to'xtatmaslikning o'zi katta yutuq. Rejangizdagi vazifalarni birin-ketin yoping.",
 ]
 
 
-def default_user_data() -> dict:
-    return {
-        "name": None,
-        "waiting_for_name": False,
-        "todos": [],      # {"id": int, "period": "daily|weekly|monthly|yearly", "title": str, "due_date": "YYYY-MM-DD", "done": bool|None, "last_nudge": str|None, "reported": bool}
-        "reminders": [],  # {"id": int, "title": str, "date": "YYYY-MM-DD", "time": "HH:MM|None", "is_today_timed": bool, "status": "pending|done|cancelled", "last_alert": str|None, "exact_sent": bool}
-        "history": {      # oxirgi yakunlangan ko'rsatkich (foiz) har bir toifa uchun
-            "daily": None,
-            "weekly": None,
-            "monthly": None,
-            "yearly": None,
-        },
-    }
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"RejaLi bot is running")
+
+    def log_message(self, format, *args):
+        return
+
+
+def run_dummy_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+
+def now_uz() -> datetime:
+    return datetime.utcnow() + UZ_OFFSET
 
 
 def load_data() -> dict:
     if not os.path.exists(DATA_FILE):
-        return {"users": {}, "next_id": 1}
+        return {}
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, dict):
-                return {"users": {}, "next_id": 1}
-            data.setdefault("users", {})
-            data.setdefault("next_id", 1)
-            return data
+            return json.load(f)
     except (json.JSONDecodeError, OSError):
-        return {"users": {}, "next_id": 1}
+        return {}
 
 
 def save_data(data: dict) -> None:
@@ -62,606 +67,262 @@ def save_data(data: dict) -> None:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-store = load_data()
+def get_user(data: dict, chat_id: str) -> dict:
+    if chat_id not in data:
+        data[chat_id] = {
+            "name": None,
+            "waiting_name": False,
+            "waiting_task_period": None,
+            "waiting_reminder": False,
+            "tasks": {"bugun": [], "hafta": [], "oy": []},
+            "reminders": [],
+        }
+    return data[chat_id]
 
 
-def get_user(chat_id: int) -> dict:
-    key = str(chat_id)
-    if key not in store["users"]:
-        store["users"][key] = default_user_data()
-    u = store["users"][key]
-    u.setdefault("name", None)
-    u.setdefault("waiting_for_name", False)
-    u.setdefault("todos", [])
-    u.setdefault("reminders", [])
-    u.setdefault("history", {"daily": None, "weekly": None, "monthly": None, "yearly": None})
-    return u
-
-
-def gen_id() -> int:
-    val = store["next_id"]
-    store["next_id"] += 1
-    return val
-
-
-def period_label(period: str) -> str:
-    return {
-        "daily": "Kunlik",
-        "weekly": "Haftalik",
-        "monthly": "Oylik",
-        "yearly": "Yillik",
-    }.get(period, period)
-
-
-def parse_period_arg(raw: str) -> str | None:
-    mapping = {
-        "kun": "daily",
-        "kunlik": "daily",
-        "daily": "daily",
-        "hafta": "weekly",
-        "haftalik": "weekly",
-        "weekly": "weekly",
-        "oy": "monthly",
-        "oylik": "monthly",
-        "monthly": "monthly",
-        "yil": "yearly",
-        "yillik": "yearly",
-        "yearly": "yearly",
-    }
-    return mapping.get(raw.lower().strip())
-
-
-def parse_date_token(token: str) -> str | None:
-    t = token.lower().strip()
-    today = datetime.now().date()
-    if t in ("bugun", "today"):
-        return today.strftime("%Y-%m-%d")
-    if t in ("erta", "ertaga", "tomorrow"):
-        return (today + timedelta(days=1)).strftime("%Y-%m-%d")
-    if t in ("indinga",):
-        return (today + timedelta(days=2)).strftime("%Y-%m-%d")
-    for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d.%m"):
-        try:
-            dt = datetime.strptime(t, fmt)
-            year = today.year if fmt == "%d.%m" else dt.year
-            return datetime(year, dt.month, dt.day).strftime("%Y-%m-%d")
-        except ValueError:
-            continue
-    return None
-
-
-def default_end_date_for_period(period: str, start_date_str: str) -> str:
-    d = datetime.strptime(start_date_str, "%Y-%m-%d").date()
-    if period == "daily":
-        return d.strftime("%Y-%m-%d")
-    if period == "weekly":
-        return (d + timedelta(days=6)).strftime("%Y-%m-%d")
-    if period == "monthly":
-        return (d + timedelta(days=29)).strftime("%Y-%m-%d")
-    if period == "yearly":
-        return (d + timedelta(days=364)).strftime("%Y-%m-%d")
-    return d.strftime("%Y-%m-%d")
-
-
-def welcome_guide_text(name: str | None) -> str:
-    greeting = f"Assalomu alaykum, *{name}*!" if name else "Assalomu alaykum!"
-    return (
-        f"{greeting} Men *RejaLi* botiman — sizning shaxsiy rejalashtirish, eslatma va intizom yordamchingizman.\n\n"
-        "📌 *Men nimalar qila olaman?*\n"
-        "1️⃣ *Ismingiz bilan murojaat:* Sizga faqat o'zingiz kiritgan ismingiz bilan xabar beraman.\n"
-        "2️⃣ *To-Do List (Kunlik, Haftalik, Oylik, Yillik):* Rejalar qo'shasiz, qaysi sanagacha/kunga ekanini ko'rasiz va *bajarildi (✅)* yoki *bajarilmadi (❌)* deb belgilaysiz.\n"
-        "3️⃣ *Ruhlantiruvchi xabarlar:*\n"
-        "   • *Kunlik* planda — taxminan har *2–3 soatda* ruhlantiraman.\n"
-        "   • *Haftalik* planda — *har kuni* ruhlantiraman.\n"
-        "   • *Oylik* planda — *haftada 2 marta* ruhlantiraman.\n"
-        "   • *Yillik* planda — *har oy* ruhlantiraman.\n"
-        "4️⃣ *Eslatmalar:*\n"
-        "   • *Bugungi* kunga aniq soat (`HH:MM`) qo'ysangiz — *aynan o'sha vaqtda* eslataman.\n"
-        "   • *Ertaga yoki undan keyingi kunlarga* eslatma qo'ysangiz — *Bajarildi* yoki *Bekor qilindi* tugmasini bosmaguningizcha *har 2 soatda* eslatib turaman.\n"
-        "5️⃣ *Foiz va o'sish/kamayish tahlili:* Muddati tugaganda bajarilgan/bajarilmagan holatga qarab *foiz (%)* chiqaraman va shu toifadagi *oldingi to-do listga nisbatan* qanchaga oshgani yoki kamayganini aytaman.\n\n"
-        "🛠 *Asosiy buyruqlar:*\n"
-        "• `/ism` — ismingizni o'zgartirish\n"
-        "• `/todo <kunlik|haftalik|oylik|yillik> [sana] <vazifa>` — to-do qo'shish\n"
-        "  Masalan: `/todo kunlik bugun Matematika masalalarini ishlash`\n"
-        "  Masalan: `/todo haftalik 19.12.2026 Ingliz tili kitobini tugatish`\n"
-        "• `/todos` — to-do ro'yxatini ko'rish va ✅ / ❌ belgilash\n"
-        "• `/eslat <sana> [HH:MM] <matn>` — eslatma qo'shish\n"
-        "  Masalan: `/eslat bugun 16:30 Ustoz bilan uchrashuv`\n"
-        "  Masalan: `/eslat ertaga Ustoz bilan uchrashuv`\n"
-        "• `/eslatmalar` — faol eslatmalarni ko'rish\n"
-        "• `/yakun <kunlik|haftalik|oylik|yillik>` — toifa bo'yicha foiz va oldingi natija bilan solishtirmani ko'rish"
+def tasks_keyboard(user: dict, period: str) -> InlineKeyboardMarkup:
+    items = user["tasks"].get(period, [])
+    rows = []
+    for idx, item in enumerate(items):
+        status = "✅" if item.get("done") else "⬜"
+        text = f"{status} {item['title']}"
+        rows.append([InlineKeyboardButton(text, callback_data=f"toggle:{period}:{idx}")])
+    rows.append(
+        [
+            InlineKeyboardButton("➕ Vazifa qo'shish", callback_data=f"add_task:{period}"),
+            InlineKeyboardButton("🗑 Bajarilganlarni tozalash", callback_data=f"clear_done:{period}"),
+        ]
     )
+    return InlineKeyboardMarkup(rows)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    u["waiting_for_name"] = True
-    save_data(store)
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
 
-    text = (
-        welcome_guide_text(u["name"])
-        + "\n\n✍️ *Davom etish uchun ismingizni yozib yuboring:*\n"
-          "(Masalan: *Asadbek*)"
-    )
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def change_name_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    u["waiting_for_name"] = True
-    save_data(store)
-    await update.message.reply_text("Yangi ismingizni yozib yuboring:")
-
-
-async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    text = (update.message.text or "").strip()
-
-    if u.get("waiting_for_name") or not u.get("name"):
-        if not text or len(text) > 50:
-            await update.message.reply_text("Iltimos, ismingizni qisqa va aniq yozing.")
-            return
-        u["name"] = text
-        u["waiting_for_name"] = False
-        save_data(store)
+    if not user.get("name"):
+        user["waiting_name"] = True
+        save_data(data)
         await update.message.reply_text(
-            f"Juda soz, *{u['name']}*! Bundan buyon sizga faqat shu ism bilan murojaat qilaman.\n"
-            "Barcha buyruqlarni ko'rish uchun `/start` yoki `/todos` ni bosing.",
-            parse_mode="Markdown",
+            "Assalomu alaykum! Men RejaLi — rejalaringiz va vazifalaringizni tartibga soluvchi yordamchingizman.\n"
+            "Sizga qanday murojaat qilay? Ismingizni yozing:"
         )
         return
 
+    name = user["name"]
     await update.message.reply_text(
-        f"{u['name']}, buyruqlardan foydalaning: `/todo`, `/todos`, `/eslat`, `/eslatmalar`, `/yakun` yoki `/start`.",
-        parse_mode="Markdown",
+        f"Xush kelibsiz, {name}! RejaLi tayyor.\n\n"
+        "Buyruqlar:\n"
+        "/bugun — Bugungi rejalar\n"
+        "/hafta — Haftalik rejalar\n"
+        "/oy — Oylik rejalar\n"
+        "/eslat — Eslatma qo'shish (masalan: /eslat 21:30 Kitob o'qish)\n"
+        "/eslatmalar — Eslatmalar ro'yxati\n"
+        "/ism — Ismni o'zgartirish"
     )
 
 
-async def add_todo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
+async def name_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
+    user["waiting_name"] = True
+    save_data(data)
+    await update.message.reply_text("Yangi ismingizni yozing:")
 
-    if len(context.args) < 2:
-        await update.message.reply_text(
-            f"{name}, format: `/todo <kunlik|haftalik|oylik|yillik> [sana] <vazifa>`\n"
-            "Masalan: `/todo kunlik bugun Kitob o'qish` yoki `/todo oylik 12.01.2027 Loyihani yakunlash`",
-            parse_mode="Markdown",
-        )
-        return
 
-    period = parse_period_arg(context.args[0])
-    if not period:
-        await update.message.reply_text(
-            f"{name}, muddat turini `kunlik`, `haftalik`, `oylik` yoki `yillik` deb kiriting.",
-            parse_mode="Markdown",
-        )
-        return
+async def show_period_tasks(update: Update, period: str, label: str) -> None:
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
+    name = user.get("name") or "Do'stim"
+    items = user["tasks"].get(period, [])
 
-    rest = context.args[1:]
-    parsed_date = parse_date_token(rest[0])
-    if parsed_date and len(rest) >= 2:
-        start_date = parsed_date
-        title = " ".join(rest[1:])
+    if not items:
+        msg = f"{name}, {label} rejangizda hali vazifa yo'q."
     else:
-        start_date = datetime.now().strftime("%Y-%m-%d")
-        title = " ".join(rest)
+        lines = [f"📌 {name} — {label} rejalar:"]
+        for i, t in enumerate(items, 1):
+            mark = "✅" if t.get("done") else "⬜"
+            lines.append(f"{i}. {mark} {t['title']}")
+        msg = "\n".join(lines)
 
-    due_date = default_end_date_for_period(period, start_date)
-
-    item = {
-        "id": gen_id(),
-        "period": period,
-        "title": title,
-        "due_date": due_date,
-        "done": None,          # None = kutilmoqda, True = bajarildi, False = bajarilmadi
-        "last_nudge": None,
-        "reported": False,
-    }
-    u["todos"].append(item)
-    save_data(store)
-
-    await update.message.reply_text(
-        f"✅ *{name}*, yangi to-do qo'shildi!\n"
-        f"• Toifa: *{period_label(period)}*\n"
-        f"• Sana / Muddat: *{due_date}*\n"
-        f"• Vazifa: {title}",
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text(msg, reply_markup=tasks_keyboard(user, period))
 
 
-async def list_todos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
-
-    if not u["todos"]:
-        await update.message.reply_text(
-            f"{name}, hozircha to-do ro'yxatingiz bo'sh. `/todo kunlik Vazifa` orqali qo'shing.",
-            parse_mode="Markdown",
-        )
-        return
-
-    await update.message.reply_text(
-        f"📋 *{name}*ning To-Do ro'yxati (har bir band uchun ✅ yoki ❌ bosing):",
-        parse_mode="Markdown",
-    )
-
-    for t in u["todos"]:
-        if t["done"] is True:
-            status_icon = "✅ Bajarildi"
-        elif t["done"] is False:
-            status_icon = "❌ Bajarilmadi"
-        else:
-            status_icon = "⏳ Kutilmoqda"
-
-        msg = (
-            f"*{t['title']}*\n"
-            f"📅 Muddat: `{t['due_date']}` | 🗂 Toifa: *{period_label(t['period'])}*\n"
-            f"Holat: {status_icon}"
-        )
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("✅ Bajarildi", callback_data=f"todo_done:{t['id']}"),
-                InlineKeyboardButton("❌ Bajarilmadi", callback_data=f"todo_fail:{t['id']}"),
-                InlineKeyboardButton("🗑 O'chirish", callback_data=f"todo_del:{t['id']}"),
-            ]
-        ])
-        await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=keyboard)
+async def bugun_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_period_tasks(update, "bugun", "bugungi")
 
 
-async def add_reminder_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
+async def hafta_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_period_tasks(update, "hafta", "haftalik")
+
+
+async def oy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show_period_tasks(update, "oy", "oylik")
+
+
+async def eslat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
 
     if len(context.args) < 2:
         await update.message.reply_text(
-            f"{name}, format: `/eslat <sana> [HH:MM] <matn>`\n"
-            "• Bugun uchun aniq vaqt: `/eslat bugun 17:00 Dars qilish`\n"
-            "• Ertaga yoki keyingi kunga: `/eslat ertaga Ustoz bilan uchrashuv`",
-            parse_mode="Markdown",
+            "Format: /eslat HH:MM Vazifa matni\nMasalan: /eslat 21:00 Matematika mashqlari"
         )
         return
 
-    date_str = parse_date_token(context.args[0])
-    if not date_str:
-        await update.message.reply_text(
-            f"{name}, sanani to'g'ri kiriting (masalan: `bugun`, `ertaga`, `15.12.2026` yoki `2026-12-15`).",
-            parse_mode="Markdown",
-        )
-        return
-
-    rest = context.args[1:]
-    time_str = None
+    time_str = context.args[0]
+    task_text = " ".join(context.args[1:]).strip()
     try:
-        datetime.strptime(rest[0], "%H:%M")
-        time_str = rest[0]
-        title = " ".join(rest[1:])
+        datetime.strptime(time_str, "%H:%M")
     except ValueError:
-        title = " ".join(rest)
-
-    if not title:
-        await update.message.reply_text(f"{name}, eslatma matnini ham yozing.")
+        await update.message.reply_text("Vaqtni HH:MM ko'rinishida kiriting (masalan: 08:30 yoki 21:15).")
         return
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    is_today_timed = (date_str == today_str and time_str is not None)
-
-    rem = {
-        "id": gen_id(),
-        "title": title,
-        "date": date_str,
-        "time": time_str,
-        "is_today_timed": is_today_timed,
-        "status": "pending",
-        "last_alert": None,
-        "exact_sent": False,
-    }
-    u["reminders"].append(rem)
-    save_data(store)
-
-    if is_today_timed:
-        info = f"Bugun soat *{time_str}* da aynan o'sha vaqtda eslataman."
-    else:
-        info = "Bajarildi yoki Bekor qilindi tugmasini bosmaguningizcha *har 2 soatda* eslatib turaman."
-
-    await update.message.reply_text(
-        f"🔔 *{name}*, eslatma saqlandi!\n"
-        f"• Sana: *{date_str}*" + (f" ({time_str})" if time_str else "") + "\n"
-        f"• Matn: {title}\n"
-        f"• Tartib: {info}",
-        parse_mode="Markdown",
-    )
+    user["reminders"].append({"time": time_str, "text": task_text, "sent_today": ""})
+    save_data(data)
+    await update.message.reply_text(f"⏰ Eslatma saqlandi: {time_str} — {task_text} (Toshkent vaqti, UTC+5).")
 
 
-async def list_reminders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
-
-    active = [r for r in u["reminders"] if r["status"] == "pending"]
-    if not active:
-        await update.message.reply_text(f"{name}, hozircha faol eslatmalar yo'q.")
+async def eslatmalar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
+    reminders = user.get("reminders", [])
+    if not reminders:
+        await update.message.reply_text("Hozircha faol eslatmalar yo'q.")
         return
+    lines = ["⏰ Faol eslatmalar:"]
+    for idx, r in enumerate(reminders, 1):
+        lines.append(f"{idx}. {r['time']} — {r['text']}")
+    await update.message.reply_text("\n".join(lines))
 
-    for r in active:
-        when_str = f"{r['date']}" + (f" {r['time']}" if r["time"] else "")
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("✅ Bajarildi", callback_data=f"rem_done:{r['id']}"),
-                InlineKeyboardButton("🚫 Bekor qilindi", callback_data=f"rem_cancel:{r['id']}"),
-            ]
-        ])
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text:
+        return
+    text = update.message.text.strip()
+    data = load_data()
+    chat_id = str(update.effective_chat.id)
+    user = get_user(data, chat_id)
+
+    if user.get("waiting_name"):
+        user["name"] = text
+        user["waiting_name"] = False
+        save_data(data)
         await update.message.reply_text(
-            f"🔔 *{r['title']}*\n📅 Vaqt: `{when_str}`",
-            parse_mode="Markdown",
-            reply_markup=keyboard,
-        )
-
-
-def compute_and_record_summary(u: dict, period: str, remove_evaluated: bool = True) -> str | None:
-    name = u["name"] or "Foydalanuvchi"
-    matching = [t for t in u["todos"] if t["period"] == period]
-    if not matching:
-        return None
-
-    total = len(matching)
-    completed = sum(1 for t in matching if t["done"] is True)
-    failed = sum(1 for t in matching if t["done"] is False or t["done"] is None)
-    percent = round((completed / total) * 100, 1)
-
-    prev_percent = u["history"].get(period)
-    if prev_percent is None:
-        diff_line = "• Oldingi natija bilan taqqoslash: *Birinchi ko'rsatkich (oldingi ma'lumot yo'q)*"
-    else:
-        diff = round(percent - prev_percent, 1)
-        if diff > 0:
-            diff_line = f"• Oldingi *{period_label(period).lower()}* to-do listga nisbatan: *+{diff}% oshdi* 📈 (oldingisi: {prev_percent}%)"
-        elif diff < 0:
-            diff_line = f"• Oldingi *{period_label(period).lower()}* to-do listga nisbatan: *{diff}% kamaydi* 📉 (oldingisi: {prev_percent}%)"
-        else:
-            diff_line = f"• Oldingi *{period_label(period).lower()}* to-do listga nisbatan: *o'zgarmadi (0%)* ➖ ({prev_percent}%)"
-
-    u["history"][period] = percent
-    if remove_evaluated:
-        u["todos"] = [t for t in u["todos"] if t["period"] != period]
-
-    return (
-        f"📊 *{name}*, *{period_label(period)}* To-Do yakuniy hisoboti:\n"
-        f"• Jami rejalar: *{total}*\n"
-        f"• Bajarilgani: *{completed}* | Bajarilmagani: *{failed}*\n"
-        f"• Bajarilish ko'rsatkichi: *{percent}%*\n"
-        f"{diff_line}"
-    )
-
-
-async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
-
-    if not context.args:
-        await update.message.reply_text(
-            f"{name}, toifani kiriting: `/yakun kunlik`, `/yakun haftalik`, `/yakun oylik` yoki `/yakun yillik`",
-            parse_mode="Markdown",
+            f"Juda yaxshi, {text}! Endi /bugun, /hafta, /oy yoki /eslat buyruqlaridan foydalanishingiz mumkin."
         )
         return
 
-    period = parse_period_arg(context.args[0])
-    if not period:
-        await update.message.reply_text(f"{name}, noto'g'ri toifa. `kunlik`, `haftalik`, `oylik` yoki `yillik` yozing.")
+    period = user.get("waiting_task_period")
+    if period in ("bugun", "hafta", "oy"):
+        user["tasks"][period].append({"title": text, "done": False})
+        user["waiting_task_period"] = None
+        save_data(data)
+        await update.message.reply_text(
+            f"✅ Vazifa qo'shildi ({period}): {text}",
+            reply_markup=tasks_keyboard(user, period),
+        )
         return
 
-    report = compute_and_record_summary(u, period, remove_evaluated=False)
-    save_data(store)
-    if not report:
-        await update.message.reply_text(f"{name}, *{period_label(period)}* toifasida hozircha rejalar yo'q.", parse_mode="Markdown")
-        return
-
-    await update.message.reply_text(report, parse_mode="Markdown")
+    await update.message.reply_text("Vazifa qo'shish uchun /bugun, /hafta yoki /oy buyrug'ini bosing.")
 
 
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    parts = query.data.split(":")
+    action = parts[0]
 
-    chat_id = query.message.chat.id
-    u = get_user(chat_id)
-    name = u["name"] or "Foydalanuvchi"
-    data_str = query.data or ""
+    data = load_data()
+    chat_id = str(query.message.chat_id)
+    user = get_user(data, chat_id)
 
-    if ":" not in data_str:
-        return
-    action, raw_id = data_str.split(":", 1)
-    try:
-        item_id = int(raw_id)
-    except ValueError:
-        return
+    if action == "toggle" and len(parts) == 3:
+        _, period, idx_str = parts
+        idx = int(idx_str)
+        items = user["tasks"].get(period, [])
+        if 0 <= idx < len(items):
+            items[idx]["done"] = not items[idx].get("done", False)
+            save_data(data)
+            if items[idx]["done"]:
+                name = user.get("name") or "Do'stim"
+                mot = random.choice(MOTIVATION_MESSAGES).format(name=name)
+                await query.message.reply_text(f"🎉 {mot}")
+            await query.edit_message_reply_markup(reply_markup=tasks_keyboard(user, period))
 
-    if action in ("todo_done", "todo_fail", "todo_del"):
-        target = next((t for t in u["todos"] if t["id"] == item_id), None)
-        if not target:
-            await query.edit_message_text(f"{name}, bu reja allaqachon o'chirilgan yoki yakunlangan.")
-            return
+    elif action == "add_task" and len(parts) == 2:
+        _, period = parts
+        user["waiting_task_period"] = period
+        save_data(data)
+        await query.message.reply_text(f"'{period}' ro'yxatiga qo'shiladigan vazifa matnini yuboring:")
 
-        if action == "todo_done":
-            target["done"] = True
-            save_data(store)
-            await query.edit_message_text(
-                f"✅ *{name}*, bajarildi deb belgilandi!\n📌 {target['title']} (`{target['due_date']}`)",
-                parse_mode="Markdown",
-            )
-        elif action == "todo_fail":
-            target["done"] = False
-            save_data(store)
-            await query.edit_message_text(
-                f"❌ *{name}*, bajarilmadi deb belgilandi.\n📌 {target['title']} (`{target['due_date']}`)",
-                parse_mode="Markdown",
-            )
-        elif action == "todo_del":
-            u["todos"].remove(target)
-            save_data(store)
-            await query.edit_message_text(
-                f"🗑 *{name}*, reja o'chirildi: *{target['title']}*",
-                parse_mode="Markdown",
-            )
-
-    elif action in ("rem_done", "rem_cancel"):
-        rem = next((r for r in u["reminders"] if r["id"] == item_id), None)
-        if not rem:
-            await query.edit_message_text(f"{name}, bu eslatma allaqachon yopilgan.")
-            return
-
-        if action == "rem_done":
-            rem["status"] = "done"
-            save_data(store)
-            await query.edit_message_text(
-                f"✅ *{name}*, eslatma *Bajarildi* deb belgilandi: *{rem['title']}*",
-                parse_mode="Markdown",
-            )
-        elif action == "rem_cancel":
-            rem["status"] = "cancelled"
-            save_data(store)
-            await query.edit_message_text(
-                f"🚫 *{name}*, eslatma *Bekor qilindi*: *{rem['title']}*",
-                parse_mode="Markdown",
-            )
+    elif action == "clear_done" and len(parts) == 2:
+        _, period = parts
+        user["tasks"][period] = [t for t in user["tasks"].get(period, []) if not t.get("done")]
+        save_data(data)
+        await query.edit_message_reply_markup(reply_markup=tasks_keyboard(user, period))
 
 
-def should_send_motivation(period: str, last_nudge_str: str | None, now: datetime) -> bool:
-    if not last_nudge_str:
-        return True
-    last_dt = datetime.fromisoformat(last_nudge_str)
-    elapsed = now - last_dt
-    if period == "daily":
-        return elapsed >= timedelta(hours=2, minutes=30)  # taxminan har 2-3 soatda
-    if period == "weekly":
-        return elapsed >= timedelta(hours=24)             # har kuni
-    if period == "monthly":
-        return elapsed >= timedelta(days=3, hours=12)     # haftada 2 marta
-    if period == "yearly":
-        return elapsed >= timedelta(days=30)              # har oy
-    return False
+async def check_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    now = now_uz()
+    current_hm = now.strftime("%H:%M")
+    today_str = now.strftime("%Y-%m-%d")
 
+    data = load_data()
+    changed = False
 
-async def background_scheduler(app):
-    while True:
-        now = datetime.now()
-        today_str = now.strftime("%Y-%m-%d")
-        now_hm = now.strftime("%H:%M")
-        changed = False
-
-        for chat_key, u in list(store.get("users", {}).items()):
-            chat_id = int(chat_key)
-            name = u.get("name") or "Foydalanuvchi"
-
-            # 1. Eslatmalarni tekshirish
-            for rem in u.get("reminders", []):
-                if rem.get("status") != "pending":
-                    continue
-
-                # Bugungi kun uchun aniq soat belgilangan bo'lsa -> aynan o'sha vaqtda
-                if rem.get("is_today_timed") and rem.get("date") == today_str:
-                    if rem.get("time") == now_hm and not rem.get("exact_sent"):
-                        rem["exact_sent"] = True
-                        changed = True
-                        keyboard = InlineKeyboardMarkup([
-                            [
-                                InlineKeyboardButton("✅ Bajarildi", callback_data=f"rem_done:{rem['id']}"),
-                                InlineKeyboardButton("🚫 Bekor qilindi", callback_data=f"rem_cancel:{rem['id']}"),
-                            ]
-                        ])
-                        await app.bot.send_message(
-                            chat_id=chat_id,
-                            text=f"⏰ *{name}*, eslatma vaqti bo'ldi!\n\n📌 *{rem['title']}* ({rem['time']})",
-                            parse_mode="Markdown",
-                            reply_markup=keyboard,
-                        )
-
-                # Ertaga yoki undan keyingi kunlar uchun eslatma -> har 2 soatda (tugma bosilguncha)
-                elif rem.get("date") and rem["date"] > today_str:
-                    last_alert = rem.get("last_alert")
-                    due_for_alert = (
-                        last_alert is None
-                        or (now - datetime.fromisoformat(last_alert)) >= timedelta(hours=2)
+    for chat_id, user in data.items():
+        name = user.get("name") or "Do'stim"
+        for rem in user.get("reminders", []):
+            if rem.get("time") == current_hm and rem.get("sent_today") != today_str:
+                rem["sent_today"] = today_str
+                changed = True
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(chat_id),
+                        text=f"⏰ Eslatma, {name}!\nVazifa: {rem['text']}",
                     )
-                    if due_for_alert:
-                        rem["last_alert"] = now.isoformat()
-                        changed = True
-                        keyboard = InlineKeyboardMarkup([
-                            [
-                                InlineKeyboardButton("✅ Bajarildi", callback_data=f"rem_done:{rem['id']}"),
-                                InlineKeyboardButton("🚫 Bekor qilindi", callback_data=f"rem_cancel:{rem['id']}"),
-                            ]
-                        ])
-                        await app.bot.send_message(
-                            chat_id=chat_id,
-                            text=(
-                                f"🔔 *{name}*, *({rem['date']})* sanasi uchun rejalashtirgan "
-                                f"*{rem['title']}* eslatmangiz bor!\n"
-                                "Holatini belgilang:"
-                            ),
-                            parse_mode="Markdown",
-                            reply_markup=keyboard,
-                        )
+                except Exception:
+                    pass
 
-            # 2. To-Do ruhlantiruvchi xabarlar va muddati tugagan to-do hisobotlari
-            for period in ("daily", "weekly", "monthly", "yearly"):
-                period_items = [t for t in u.get("todos", []) if t["period"] == period and t["done"] is None]
-                if period_items:
-                    # Ruhlantirish xabari
-                    if any(should_send_motivation(period, t.get("last_nudge"), now) for t in period_items):
-                        quote = random.choice(MOTIVATION_MESSAGES).format(name=name)
-                        for t in period_items:
-                            t["last_nudge"] = now.isoformat()
-                        changed = True
-                        await app.bot.send_message(
-                            chat_id=chat_id,
-                            text=f"💪 *{period_label(period)} reja ({name}):*\n{quote}",
-                            parse_mode="Markdown",
-                        )
-
-                # Muddati o'tgan to-do listni tekshirish (kun oxiri / muddat tugashi)
-                expired_group = [t for t in u.get("todos", []) if t["period"] == period and t["due_date"] < today_str]
-                if expired_group:
-                    report = compute_and_record_summary(u, period, remove_evaluated=True)
-                    changed = True
-                    if report:
-                        await app.bot.send_message(
-                            chat_id=chat_id,
-                            text=report,
-                            parse_mode="Markdown",
-                        )
-
-        if changed:
-            save_data(store)
-
-        await asyncio.sleep(20)
+    if changed:
+        save_data(data)
 
 
-async def post_init(app):
-    asyncio.create_task(background_scheduler(app))
+async def post_init(application) -> None:
+    if application.job_queue:
+        application.job_queue.run_repeating(check_reminders, interval=30, first=5)
 
 
-def main():
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
+def main() -> None:
+    threading.Thread(target=run_dummy_server, daemon=True).start()
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("ism", change_name_cmd))
-    app.add_handler(CommandHandler("todo", add_todo))
-    app.add_handler(CommandHandler("todos", list_todos))
-    app.add_handler(CommandHandler("eslat", add_reminder_cmd))
-    app.add_handler(CommandHandler("eslatmalar", list_reminders_cmd))
-    app.add_handler(CommandHandler("yakun", summary_cmd))
-    app.add_handler(CallbackQueryHandler(button_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .post_init(post_init)
+        .build()
+    )
 
-    print("RejaLi bot (to'liq funksiyali) ishga tushdi...")
-    app.run_polling()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("ism", name_cmd))
+    app.add_handler(CommandHandler("bugun", bugun_cmd))
+    app.add_handler(CommandHandler("hafta", hafta_cmd))
+    app.add_handler(CommandHandler("oy", oy_cmd))
+    app.add_handler(CommandHandler("eslat", eslat_cmd))
+    app.add_handler(CommandHandler("eslatmalar", eslatmalar_cmd))
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
