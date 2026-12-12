@@ -17,7 +17,7 @@ from telegram.ext import (
 )
 
 # 1. @BotFather dan olgan tokeningizni shu yerga qo'ying
-BOT_TOKEN = "9184640870:AAEH1SktubZ1q2b3A8Ve5AvAWbeOZ-pLpLo"
+BOT_TOKEN = "9184640870:AAE0X9mqN-KotFR2h8ScdiBXbQUEp3Y-GAI"
 
 DATA_FILE = "rejali_data.json"
 UZ_OFFSET = timedelta(hours=5)
