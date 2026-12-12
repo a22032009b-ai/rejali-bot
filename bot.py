@@ -14,7 +14,7 @@ from telegram.ext import (
 )
 
 # 1. @BotFather dan olgan tokeningizni shu yerga qo'ying
-BOT_TOKEN = "9184640870:AAGXCBSNpEpgryyWVRXixltri2VKW3sIgk0"
+BOT_TOKEN = "9184640870:AAEH1SktubZ1q2b3A8Ve5AvAWbeOZ-pLpLo"
 
 DATA_FILE = "rejali_data.json"
 
