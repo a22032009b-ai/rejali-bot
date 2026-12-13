@@ -24,7 +24,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("RejaLi")
 
-BOT_TOKEN = os.environ.get("9184640870:AAHn3Nu1phzF8t2wpSs8m2jkfnnNXqEVRgA", "").strip()
+BOT_TOKEN = (
+    os.environ.get("BOT_TOKEN", "").strip()
+    or "9184640870:AAHn3Nu1phzF8t2wpSs8m2jkfnnNXqEVRgA"
+)
 DATA_FILE = "rejali_data.json"
 UZ_OFFSET = timedelta(hours=5)
 
