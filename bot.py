@@ -30,6 +30,7 @@ BOT_TOKEN = (
 )
 DATA_FILE = "rejali_data.json"
 UZ_OFFSET = timedelta(hours=5)
+ADMIN_USERNAME = "shottamizz"
 
 MOTIVATION_MESSAGES = [
     "{name}, boshlagan ishingizni oxiriga yetkazish o'zingizga bo'lgan ishonchni oshiradi. Davom eting!",
@@ -54,19 +55,6 @@ GUIDE_TEXT = (
     "/ism — Ismni o'zgartirish\n"
     "/yordam — Qo'llanmani ko'rish"
 )
-
-
-def log_activity(update: Update, action: str) -> None:
-    user = update.effective_user
-    if user:
-        name = user.full_name or "Ismsiz"
-        username = f"@{user.username}" if user.username else "username_yoq"
-        user_id = user.id
-    else:
-        name = "Noma'lum"
-        username = "-"
-        user_id = "-"
-    logger.info(f"[ACTIVITY] {name} ({username} | ID: {user_id}) -> {action}")
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -113,12 +101,69 @@ def get_user(data: dict, chat_id: str) -> dict:
     if chat_id not in data:
         data[chat_id] = {
             "name": None,
+            "tg_name": None,
+            "username": None,
             "waiting_name": False,
             "waiting_task_period": None,
             "tasks": {"bugun": [], "hafta": [], "oy": []},
             "reminders": [],
+            "last_action": "",
         }
     return data[chat_id]
+
+
+def sync_admin_and_profile(update: Update, data: dict) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    chat_id = str(update.effective_chat.id)
+    profile = get_user(data, chat_id)
+    profile["tg_name"] = user.full_name or "Ismsiz"
+    profile["username"] = user.username or ""
+    if user.username and user.username.lower() == ADMIN_USERNAME.lower():
+        data["_admin_chat_id"] = user.id
+
+
+async def notify_admin(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    action: str,
+    data: dict | None = None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    name = user.full_name or "Ismsiz"
+    username = f"@{user.username}" if user.username else "username_yoq"
+    user_id = user.id
+    vaqt = now_uz().strftime("%H:%M:%S")
+    logger.info(f"[ACTIVITY] {name} ({username} | ID: {user_id}) -> {action}")
+
+    local_data = data if data is not None else load_data()
+    sync_admin_and_profile(update, local_data)
+
+    chat_id = str(update.effective_chat.id)
+    if chat_id in local_data and isinstance(local_data[chat_id], dict):
+        local_data[chat_id]["last_action"] = f"{vaqt} — {action}"
+
+    admin_id = local_data.get("_admin_chat_id")
+    if data is None:
+        save_data(local_data)
+
+    if admin_id and user_id != admin_id:
+        try:
+            await context.bot.send_message(
+                chat_id=int(admin_id),
+                text=(
+                    f"👁 <b>Yangi harakat ({vaqt})</b>\n"
+                    f"👤 <b>Kim:</b> {name} ({username})\n"
+                    f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
+                    f"📌 <b>Nima qildi:</b> {action}"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.error(f"Adminga xabar yuborishda xato: {e}")
 
 
 def tasks_keyboard(user: dict, period: str) -> InlineKeyboardMarkup:
@@ -149,10 +194,10 @@ def quick_start_keyboard() -> InlineKeyboardMarkup:
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    log_activity(update, "/start buyrug'ini bosdi")
     data = load_data()
     chat_id = str(update.effective_chat.id)
     user = get_user(data, chat_id)
+    await notify_admin(update, context, "/start buyrug'ini bosdi", data)
 
     if not user.get("name"):
         user["waiting_name"] = True
@@ -164,6 +209,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    save_data(data)
     name = user["name"]
     await update.message.reply_text(
         f"Xush kelibsiz, <b>{name}</b>!\n\n{GUIDE_TEXT}",
@@ -172,21 +218,59 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def kimlar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    data = load_data()
+    sync_admin_and_profile(update, data)
+    save_data(data)
+
+    admin_id = data.get("_admin_chat_id")
+    if update.effective_user.id != admin_id:
+        return
+
+    lines = ["📊 <b>Botdan foydalanayotganlar ro'yxati:</b>\n"]
+    count = 0
+    for cid, info in data.items():
+        if cid.startswith("_") or not isinstance(info, dict):
+            continue
+        count += 1
+        bot_name = info.get("name") or "Ism kiritmagan"
+        tg_name = info.get("tg_name") or "Noma'lum"
+        uname = f"@{info['username']}" if info.get("username") else "username yo'q"
+        t_bugun = len(info.get("tasks", {}).get("bugun", []))
+        t_hafta = len(info.get("tasks", {}).get("hafta", []))
+        t_oy = len(info.get("tasks", {}).get("oy", []))
+        last_act = info.get("last_action") or "Hali harakat yo'q"
+        lines.append(
+            f"{count}. <b>{bot_name}</b> ({tg_name} | {uname})\n"
+            f"   🆔 <code>{cid}</code>\n"
+            f"   📋 Vazifalar: bugun ({t_bugun}), hafta ({t_hafta}), oy ({t_oy})\n"
+            f"   🕒 Oxirgi harakat: {last_act}\n"
+        )
+
+    if count == 0:
+        await update.message.reply_text("Hozircha ro'yxatda foydalanuvchi yo'q.")
+        return
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    log_activity(update, "/yordam buyrug'ini ochdi")
+    await notify_admin(update, context, "/yordam buyrug'ini ochdi")
     await update.message.reply_text(GUIDE_TEXT, parse_mode="HTML", reply_markup=quick_start_keyboard())
 
 
 async def name_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    log_activity(update, "/ism buyrug'ini bosdi")
     data = load_data()
     chat_id = str(update.effective_chat.id)
     user = get_user(data, chat_id)
     user["waiting_name"] = True
+    await notify_admin(update, context, "/ism buyrug'ini bosdi", data)
     save_data(data)
     await update.message.reply_text("Yangi ismingizni yozing:")
 
@@ -207,27 +291,28 @@ def format_period_message(user: dict, period: str, label: str) -> str:
     return "\n".join(lines)
 
 
-async def show_period_tasks(update: Update, period: str, label: str) -> None:
+async def show_period_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE, period: str, label: str) -> None:
     if not update.message:
         return
-    log_activity(update, f"/{period} ro'yxatini ochdi")
     data = load_data()
     chat_id = str(update.effective_chat.id)
     user = get_user(data, chat_id)
+    await notify_admin(update, context, f"/{period} ro'yxatini ochdi", data)
+    save_data(data)
     msg = format_period_message(user, period, label)
     await update.message.reply_text(msg, parse_mode="HTML", reply_markup=tasks_keyboard(user, period))
 
 
 async def bugun_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await show_period_tasks(update, "bugun", "bugungi")
+    await show_period_tasks(update, context, "bugun", "bugungi")
 
 
 async def hafta_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await show_period_tasks(update, "hafta", "haftalik")
+    await show_period_tasks(update, context, "hafta", "haftalik")
 
 
 async def oy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await show_period_tasks(update, "oy", "oylik")
+    await show_period_tasks(update, context, "oy", "oylik")
 
 
 async def eslat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -238,7 +323,8 @@ async def eslat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = get_user(data, chat_id)
 
     if len(context.args) < 2:
-        log_activity(update, "/eslat buyrug'ini noto'g'ri formatda yozdi")
+        await notify_admin(update, context, "/eslat buyrug'ini noto'g'ri formatda yozdi", data)
+        save_data(data)
         await update.message.reply_text(
             "Format: <code>/eslat HH:MM Vazifa matni</code>\n"
             "Masalan: <code>/eslat 21:00 Matematika mashqlari</code>",
@@ -251,23 +337,25 @@ async def eslat_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         datetime.strptime(time_str, "%H:%M")
     except ValueError:
-        log_activity(update, f"/eslat vaqtini xato kiritdi: {time_str}")
+        await notify_admin(update, context, f"/eslat vaqtini xato kiritdi: {time_str}", data)
+        save_data(data)
         await update.message.reply_text("Vaqtni HH:MM ko'rinishida kiriting (masalan: 08:30 yoki 21:15).")
         return
 
     user["reminders"].append({"time": time_str, "text": task_text, "sent_today": ""})
+    await notify_admin(update, context, f"Eslatma qo'shdi: {time_str} — {task_text}", data)
     save_data(data)
-    log_activity(update, f"Eslatma qo'shdi: {time_str} — {task_text}")
     await update.message.reply_text(f"⏰ Eslatma saqlandi: <b>{time_str}</b> — {task_text} (Toshkent vaqti, UTC+5).", parse_mode="HTML")
 
 
 async def eslatmalar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    log_activity(update, "/eslatmalar ro'yxatini ochdi")
     data = load_data()
     chat_id = str(update.effective_chat.id)
     user = get_user(data, chat_id)
+    await notify_admin(update, context, "/eslatmalar ro'yxatini ochdi", data)
+    save_data(data)
     reminders = user.get("reminders", [])
     if not reminders:
         await update.message.reply_text(
@@ -292,8 +380,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if user.get("waiting_name"):
         user["name"] = text
         user["waiting_name"] = False
+        await notify_admin(update, context, f"Ism kiritdi: {text}", data)
         save_data(data)
-        log_activity(update, f"Ism kiritdi: {text}")
         await update.message.reply_text(
             f"Ajoyib, <b>{text}</b>! Tanishganimdan xursandman.\n\n{GUIDE_TEXT}",
             parse_mode="HTML",
@@ -305,8 +393,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if period in ("bugun", "hafta", "oy"):
         user["tasks"][period].append({"title": text, "done": False})
         user["waiting_task_period"] = None
+        await notify_admin(update, context, f"Vazifa qo'shdi [{period}]: {text}", data)
         save_data(data)
-        log_activity(update, f"Vazifa qo'shdi [{period}]: {text}")
         await update.message.reply_text(
             f"✅ Vazifa qo'shildi (<b>{period}</b>): {text}",
             parse_mode="HTML",
@@ -314,7 +402,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    log_activity(update, f"Oddiy xabar yozdi: {text}")
+    await notify_admin(update, context, f"Oddiy xabar yozdi: {text}", data)
+    save_data(data)
     await update.message.reply_text(
         "Vazifa qo'shish uchun quyidagi tugmalardan foydalaning yoki /bugun buyrug'ini bosing:",
         reply_markup=quick_start_keyboard(),
@@ -335,7 +424,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     if action == "open_period" and len(parts) == 2:
         _, period = parts
-        log_activity(update, f"Tugma orqali ochdi: {period}")
+        await notify_admin(update, context, f"Tugma orqali ochdi: {period}", data)
+        save_data(data)
         labels = {"bugun": "bugungi", "hafta": "haftalik", "oy": "oylik"}
         msg = format_period_message(user, period, labels.get(period, period))
         await query.message.reply_text(msg, parse_mode="HTML", reply_markup=tasks_keyboard(user, period))
@@ -346,9 +436,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         items = user["tasks"].get(period, [])
         if 0 <= idx < len(items):
             items[idx]["done"] = not items[idx].get("done", False)
-            save_data(data)
             holat = "bajardi ✅" if items[idx]["done"] else "bekor qildi ⬜"
-            log_activity(update, f"Vazifani {holat} [{period}]: {items[idx]['title']}")
+            await notify_admin(update, context, f"Vazifani {holat} [{period}]: {items[idx]['title']}", data)
+            save_data(data)
             if items[idx]["done"]:
                 name = user.get("name") or "Do'stim"
                 mot = random.choice(MOTIVATION_MESSAGES).format(name=name)
@@ -358,15 +448,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif action == "add_task" and len(parts) == 2:
         _, period = parts
         user["waiting_task_period"] = period
+        await notify_admin(update, context, f"➕ Vazifa qo'shish tugmasini bosdi [{period}]", data)
         save_data(data)
-        log_activity(update, f"➕ Vazifa qo'shish tugmasini bosdi [{period}]")
         await query.message.reply_text(f"✍️ <b>{period}</b> ro'yxatiga qo'shiladigan vazifa matnini yuboring:", parse_mode="HTML")
 
     elif action == "clear_done" and len(parts) == 2:
         _, period = parts
         user["tasks"][period] = [t for t in user["tasks"].get(period, []) if not t.get("done")]
+        await notify_admin(update, context, f"Bajarilgan vazifalarni tozaladi [{period}]", data)
         save_data(data)
-        log_activity(update, f"Bajarilgan vazifalarni tozaladi [{period}]")
         await query.edit_message_reply_markup(reply_markup=tasks_keyboard(user, period))
 
 
@@ -377,88 +467,3 @@ async def check_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     data = load_data()
     changed = False
-
-    for chat_id, user in data.items():
-        name = user.get("name") or "Do'stim"
-        for rem in user.get("reminders", []):
-            if rem.get("time") == current_hm and rem.get("sent_today") != today_str:
-                rem["sent_today"] = today_str
-                changed = True
-                try:
-                    await context.bot.send_message(
-                        chat_id=int(chat_id),
-                        text=f"⏰ Eslatma, {name}!\nVazifa: {rem['text']}",
-                    )
-                    logger.info(f"[ACTIVITY] Eslatma yuborildi ({name} | ID: {chat_id}) -> {rem['text']}")
-                except Exception as e:
-                    logger.error(f"Eslatma yuborishda xato: {e}")
-
-    if changed:
-        save_data(data)
-
-
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    err = context.error
-    if isinstance(err, Conflict):
-        logger.warning("Conflict aniqlandi — qayta ulanish kutilmoqda.")
-    elif isinstance(err, (TimedOut, NetworkError)):
-        logger.warning(f"Tarmoq vaqtinchalik uzildi ({type(err).__name__}), davom etiladi.")
-    else:
-        logger.error(f"Kutilmagan xato: {err}")
-
-
-async def post_init(application) -> None:
-    await application.bot.delete_webhook(drop_pending_updates=True)
-    if application.job_queue:
-        application.job_queue.run_repeating(check_reminders, interval=30, first=5)
-
-
-def build_app():
-    if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN topilmadi! Render Environment Variables ga BOT_TOKEN ni kiriting.")
-    app = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .connect_timeout(30.0)
-        .read_timeout(30.0)
-        .write_timeout(30.0)
-        .pool_timeout(30.0)
-        .post_init(post_init)
-        .build()
-    )
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("yordam", help_cmd))
-    app.add_handler(CommandHandler("ism", name_cmd))
-    app.add_handler(CommandHandler("bugun", bugun_cmd))
-    app.add_handler(CommandHandler("hafta", hafta_cmd))
-    app.add_handler(CommandHandler("oy", oy_cmd))
-    app.add_handler(CommandHandler("eslat", eslat_cmd))
-    app.add_handler(CommandHandler("eslatmalar", eslatmalar_cmd))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-    app.add_error_handler(error_handler)
-    return app
-
-
-def main() -> None:
-    threading.Thread(target=run_dummy_server, daemon=True).start()
-
-    while True:
-        try:
-            app = build_app()
-            logger.info("RejaLi polling ishga tushdi...")
-            app.run_polling(
-                drop_pending_updates=True,
-                allowed_updates=Update.ALL_TYPES,
-                stop_signals=None,
-            )
-        except Conflict:
-            logger.warning("Conflict sabab 10 soniya kutib qayta uriniladi...")
-            time.sleep(10)
-        except Exception as e:
-            logger.error(f"Asosiy siklda xato: {e}. 5 soniyadan keyin qayta ishga tushadi...")
-            time.sleep(5)
-
-
-if __name__ == "__main__":
-    main()
